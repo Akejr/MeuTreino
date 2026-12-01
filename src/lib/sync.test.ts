@@ -74,6 +74,43 @@ describe('servidor', () => {
   });
 });
 
+describe('modelo da IA', () => {
+  const h = { 'x-app-code': ENV.APP_ACCESS_CODE };
+  const req = () => new Request('http://x', { method: 'POST', headers: h, body: JSON.stringify({ messages: [{ role: 'user', content: 'oi' }] }) });
+  const env = { ...ENV, OPENROUTER_API_KEY: 'k' };
+
+  it('modelo aposentado (404): tenta o próximo sozinho', async () => {
+    const tentados: string[] = [];
+    const fake = (async (_u: string, init: RequestInit) => {
+      const model = JSON.parse(String(init.body)).model as string;
+      tentados.push(model);
+      if (model === 'google/gemini-2.5-flash' || model === 'google/gemini-3.8-flash')
+        return new Response(JSON.stringify({ error: { message: `${model} is no longer available on OpenRouter`, code: 404 } }), { status: 404 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'resposta' } }] }));
+    }) as typeof fetch;
+    // OPENROUTER_MODEL antigo configurado na Vercel não derruba o app
+    const r = await handleAI(req(), { ...env, OPENROUTER_MODEL: 'google/gemini-2.5-flash' }, fake);
+    expect(await r.json()).toEqual({ content: 'resposta' });
+    expect(tentados).toEqual(['google/gemini-2.5-flash', 'google/gemini-3.8-flash', 'google/gemini-3.7-flash']);
+  });
+
+  it('erro que não é do modelo (ex.: sem crédito) não troca de modelo', async () => {
+    let n = 0;
+    const fake = (async () => (n++, new Response(JSON.stringify({ error: { message: 'Insufficient credits' } }), { status: 402 }))) as typeof fetch;
+    const r = await handleAI(req(), env, fake);
+    expect(r.status).toBe(502);
+    expect(n).toBe(1);
+    expect((await r.json()).error).toContain('Insufficient credits');
+  });
+
+  it('nenhum modelo disponível: mensagem clara', async () => {
+    const fake = (async () => new Response(JSON.stringify({ error: { message: 'no provider serves this model' } }), { status: 404 })) as typeof fetch;
+    const r = await handleAI(req(), env, fake);
+    expect(r.status).toBe(502);
+    expect((await r.json()).error).toContain('Nenhum modelo de IA disponível');
+  });
+});
+
 describe('sincronização', () => {
   it('sem código não envia nada e as alterações ficam pendentes', async () => {
     storage.setData((d) => ({ ...d, meals: { ...d.meals, m1: meal('m1', 130) as any } }));

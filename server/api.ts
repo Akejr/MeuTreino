@@ -18,7 +18,20 @@ export interface Env {
 /** Dono fixo dos registros: o app tem um único usuário. */
 export const OWNER = '00000000-0000-0000-0000-000000000001';
 const DEFAULT_SUPABASE_URL = 'https://rqvhnsjfhfqzykhwvcks.supabase.co';
-const DEFAULT_MODEL = 'google/gemini-2.5-flash';
+/**
+ * Modelos em ordem de preferência. Se um deixar de existir na OpenRouter (como o gemini-2.5-flash),
+ * o servidor tenta o próximo sozinho. OPENROUTER_MODEL, se definido, é tentado primeiro.
+ * Todos aceitam texto e imagem (foto do rótulo).
+ */
+export const MODELS = ['google/gemini-3.8-flash', 'google/gemini-3.7-flash', 'google/gemini-3.1-flash-lite'];
+
+export function modelList(env: Env): string[] {
+  const first = env.OPENROUTER_MODEL?.trim();
+  return first ? [first, ...MODELS.filter((m) => m !== first)] : MODELS;
+}
+
+/** Modelo aposentado, sem provedor ou nome inválido: vale tentar outro. */
+const modelGone = (status: number, msg: string) => status === 404 || (status === 400 && /model/i.test(msg)) || /no longer available|no endpoints|not a valid model|no provider/i.test(msg);
 const MAX_BODY = 4_000_000;
 /** Versão mínima do app aceita na sincronização. */
 const MIN_CLIENT_VERSION = 2;
@@ -110,21 +123,30 @@ export async function handleAI(req: Request, env: Env, fetcher: typeof fetch = f
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 55_000);
   try {
-    const res = await fetcher('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      signal: ctrl.signal,
-      headers: {
-        Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'X-Title': 'Meu Treino',
-      },
-      body: JSON.stringify({ model: env.OPENROUTER_MODEL || DEFAULT_MODEL, messages, temperature }),
-    });
-    const data = (await res.json().catch(() => ({}))) as { error?: { message?: string }; choices?: { message?: { content?: string } }[] };
-    if (!res.ok) return json(502, { error: `OpenRouter (${res.status})${data.error?.message ? `: ${data.error.message}` : ''}` });
-    const content = data.choices?.[0]?.message?.content;
-    if (typeof content !== 'string' || !content.trim()) return json(502, { error: 'A IA retornou uma resposta vazia.' });
-    return json(200, { content: content.trim() });
+    let ultimo = '';
+    for (const model of modelList(env)) {
+      const res = await fetcher('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: {
+          Authorization: `Bearer ${env.OPENROUTER_API_KEY}`,
+          'Content-Type': 'application/json',
+          'X-Title': 'Meu Treino',
+        },
+        body: JSON.stringify({ model, messages, temperature }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: { message?: string }; choices?: { message?: { content?: string } }[] };
+      const msg = data.error?.message ?? '';
+      if (!res.ok) {
+        ultimo = `OpenRouter (${res.status}) com ${model}${msg ? `: ${msg}` : ''}`;
+        if (modelGone(res.status, msg)) continue;
+        return json(502, { error: ultimo });
+      }
+      const content = data.choices?.[0]?.message?.content;
+      if (typeof content !== 'string' || !content.trim()) return json(502, { error: 'A IA retornou uma resposta vazia.' });
+      return json(200, { content: content.trim() });
+    }
+    return json(502, { error: `Nenhum modelo de IA disponível. ${ultimo}` });
   } catch (e) {
     return json(504, { error: ctrl.signal.aborted ? 'A IA demorou demais para responder.' : `Falha ao falar com a IA: ${e instanceof Error ? e.message : e}` });
   } finally {
